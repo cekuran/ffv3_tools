@@ -4,7 +4,7 @@
     Manages Google Apps Script deployments for the backend project.
 
 .DESCRIPTION
-    Ten actions are available and chosen interactively from a keyboard
+    Eleven actions are available and chosen interactively from a keyboard
     picker (Up/Down to move, Enter to select, Esc to cancel). After every
     action except Exit, the script pauses and shows the menu again so you
     can chain multiple actions in a single run:
@@ -75,10 +75,22 @@
          `dotnet publish` for win-x64 with the .NET runtime included.
          This creates a publish folder, not an installer.
 
-     11. Exit the script.
+     11. Build, sign and package the Windows installer: publishes the
+         desktop app, signs TimeTracker.Desktop.exe/.dll with a PFX
+         certificate, compiles desktop/installer/TimeTracker.iss with
+         Inno Setup 6 and signs the resulting
+         desktop/bin/Installer/TimeTrackerSetup-<version>.exe.
+         The PFX path is saved in desktop/signing.local.json; when none is
+         saved (or the saved file no longer exists) a file dialog asks for
+         it. From the menu you can also switch to another certificate.
+         The PFX password is asked every time (or read from the
+         TIMETRACKER_CERT_PASSWORD environment variable) and never saved.
+
+     12. Exit the script.
 
     When -Description, -UndeployId, -UndeployAll, -DeploymentId, -ApiUrl,
-    or -BuildDesktop is supplied, the matching action runs without the picker.
+    -BuildDesktop or -BuildInstaller is supplied, the matching action runs
+    without the picker.
 
 .PARAMETER BackendPath
     Path to the clasp project folder (must contain .clasp.json).
@@ -144,6 +156,22 @@
     Publish the Windows desktop app for win-x64 without the menu. Cannot be
     combined with another single-shot action. Requires the .NET 10 SDK.
 
+.PARAMETER BuildInstaller
+    Publish, sign and package the Windows installer without the menu.
+    Cannot be combined with another single-shot action. Requires the
+    .NET 10 SDK and Inno Setup 6 (winget install JRSoftware.InnoSetup).
+
+.PARAMETER CertificatePath
+    Path to the PFX/P12 code-signing certificate used by -BuildInstaller
+    (or the installer menu action). It is saved to -SigningConfigFile and
+    reused on later runs, so it only needs to be passed once.
+
+.PARAMETER SigningConfigFile
+    Local JSON file storing the certificate path ("CertificatePath") and
+    the RFC 3161 timestamp server ("TimestampServer"; set it to "" to sign
+    without a timestamp). Defaults to "../desktop/signing.local.json",
+    which is git-ignored.
+
 .PARAMETER WhatIf
     If set, performs a dry-run. For the update action it lists
     deployments, lets you pick, and prints the resulting URL but never
@@ -153,6 +181,8 @@
     command that would run without running it. For the Netlify action
     it prints the netlify command that would run without running it. For
     -BuildDesktop it prints the dotnet publish command without running it.
+    For -BuildInstaller it prints the publish, signing and Inno Setup steps
+    without running them, asking for the password or saving the config.
 
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1
@@ -170,6 +200,10 @@
     pwsh ./tools/Set-ApiDeployment.ps1 -ApiUrl 'https://tasktime-cors-proxy.algo.workers.dev'
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1 -BuildDesktop
+.EXAMPLE
+    pwsh ./tools/Set-ApiDeployment.ps1 -BuildInstaller -CertificatePath "$HOME\TimeTrackerLocal.pfx"
+.EXAMPLE
+    pwsh ./tools/Set-ApiDeployment.ps1 -BuildInstaller
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -188,7 +222,11 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $ApiUrl,
     [switch] $UndeployAll,
-    [switch] $BuildDesktop
+    [switch] $BuildDesktop,
+    [switch] $BuildInstaller,
+    [ValidateNotNullOrEmpty()]
+    [string] $CertificatePath,
+    [string] $SigningConfigFile = (Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'desktop' 'signing.local.json')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -504,6 +542,7 @@ function Show-MainMenu {
         [pscustomobject]@{ Key = 'ProxyDev';  Label = 'Start local Cloudflare Worker dev server (wrangler dev)' }
         [pscustomobject]@{ Key = 'SyncProxies'; Label = 'Update proxy/ and proxy_oppo/ with an Apps Script deployment URL' }
         [pscustomobject]@{ Key = 'Desktop';   Label = 'Build and publish the Windows desktop app (win-x64)' }
+        [pscustomobject]@{ Key = 'Installer'; Label = 'Build, sign and package the Windows installer' }
         [pscustomobject]@{ Key = 'Exit';      Label = 'Exit the script' }
     )
     $choice = Show-ListPicker -Options $options -Title 'Choose an action:'
@@ -1530,6 +1569,295 @@ function Invoke-DesktopPublish {
     Write-Host 'The target PC requires the WebView2 Runtime.'
 }
 
+function Read-SigningConfig {
+    param([Parameter(Mandatory)] [string] $File)
+
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return $null }
+    try {
+        return Get-Content -LiteralPath $File -Raw | ConvertFrom-Json
+    }
+    catch {
+        Write-Warning ("Ignoring unreadable signing config {0}: {1}" -f $File, $_.Exception.Message)
+        return $null
+    }
+}
+
+function Save-SigningConfig {
+    param(
+        [Parameter(Mandatory)] [string] $File,
+        [Parameter(Mandatory)] [string] $CertificatePath,
+        [AllowEmptyString()] [string] $TimestampServer
+    )
+
+    $parent = Split-Path -Path $File -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    [ordered]@{
+        CertificatePath = $CertificatePath
+        TimestampServer = $TimestampServer
+    } | ConvertTo-Json | Set-Content -LiteralPath $File -Encoding utf8
+}
+
+function Select-CertificateFile {
+    # Shows a Windows file dialog for the PFX. WinForms dialogs need an STA
+    # thread and pwsh runs MTA, hence the dedicated runspace. Falls back to a
+    # typed path when no dialog can be shown. Returns $null on cancel.
+    param([string] $InitialPath)
+
+    try {
+        $runspace = [runspacefactory]::CreateRunspace()
+        $runspace.ApartmentState = 'STA'
+        $runspace.Open()
+        $ps = [powershell]::Create()
+        try {
+            $ps.Runspace = $runspace
+            [void] $ps.AddScript({
+                param($initial)
+                Add-Type -AssemblyName System.Windows.Forms
+                $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
+                $dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{
+                    Title           = 'Select the code-signing certificate (PFX)'
+                    Filter          = 'PFX certificate (*.pfx;*.p12)|*.pfx;*.p12|All files (*.*)|*.*'
+                    CheckFileExists = $true
+                }
+                if ($initial) {
+                    $folder = Split-Path -Path $initial -Parent
+                    if ($folder -and (Test-Path -LiteralPath $folder)) { $dialog.InitialDirectory = $folder }
+                }
+                try {
+                    if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { $dialog.FileName }
+                }
+                finally {
+                    $dialog.Dispose()
+                    $owner.Dispose()
+                }
+            }).AddArgument($InitialPath)
+            $selected = $ps.Invoke() | Select-Object -First 1
+            if ($ps.HadErrors) { throw $ps.Streams.Error[0].Exception }
+        }
+        finally {
+            $ps.Dispose()
+            $runspace.Dispose()
+        }
+    }
+    catch {
+        Write-Verbose ("File dialog unavailable: {0}" -f $_.Exception.Message)
+        $selected = (Read-Host 'Path to the PFX certificate (empty to cancel)').Trim().Trim('"')
+    }
+    if ([string]::IsNullOrWhiteSpace($selected)) { return $null }
+    return $selected
+}
+
+function Resolve-SigningSettings {
+    # Picks the certificate: -CertificatePath, then the saved config, then a
+    # file dialog. With -AllowChange (menu mode) the saved certificate can be
+    # swapped. Save=$true means the path should be written back to the config.
+    param(
+        [Parameter(Mandatory)] [string] $ConfigFile,
+        [string] $CertificatePath,
+        [switch] $AllowChange,
+        [switch] $NoPrompt
+    )
+
+    $config = Read-SigningConfig -File $ConfigFile
+    $timestamp = 'http://timestamp.digicert.com'
+    if ($config -and $config.PSObject.Properties['TimestampServer']) {
+        $timestamp = [string] $config.TimestampServer
+    }
+    $saved = if ($config -and $config.PSObject.Properties['CertificatePath']) { [string] $config.CertificatePath } else { $null }
+
+    $path = $CertificatePath
+    $save = [bool] $path
+    if (-not $path -and $saved) {
+        if (-not (Test-Path -LiteralPath $saved -PathType Leaf)) {
+            Write-Warning ("The saved certificate no longer exists: {0}" -f $saved)
+        }
+        elseif ($AllowChange -and -not $NoPrompt) {
+            $choice = Show-ListPicker -Title 'Code-signing certificate:' -Options @(
+                [pscustomobject]@{ Key = 'Saved';  Label = "Use saved certificate: $saved" }
+                [pscustomobject]@{ Key = 'Change'; Label = 'Select another certificate...' }
+            )
+            if (-not $choice) { throw 'Cancelled: no certificate selected.' }
+            if ($choice.Key -eq 'Saved') { $path = $saved }
+        }
+        else {
+            $path = $saved
+        }
+    }
+    if (-not $path) {
+        if ($NoPrompt) {
+            return [pscustomobject]@{ CertificatePath = $null; TimestampServer = $timestamp; Save = $false }
+        }
+        Write-Host 'Select the PFX certificate used to sign the app...' -ForegroundColor Cyan
+        $path = Select-CertificateFile -InitialPath $saved
+        if (-not $path) { throw 'Cancelled: no certificate selected.' }
+        $save = $true
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Certificate file not found: $path"
+    }
+    $path = (Resolve-Path -LiteralPath $path).Path
+    if ($save -and $path -eq $saved) { $save = $false }
+
+    [pscustomobject]@{ CertificatePath = $path; TimestampServer = $timestamp; Save = $save }
+}
+
+function Get-SigningCertificate {
+    # Opens the PFX (password from TIMETRACKER_CERT_PASSWORD or prompted) and
+    # checks it can sign code. The caller must Dispose() the certificate.
+    param([Parameter(Mandatory)] [string] $Path)
+
+    $password = if ($env:TIMETRACKER_CERT_PASSWORD) {
+        ConvertTo-SecureString -String $env:TIMETRACKER_CERT_PASSWORD -AsPlainText -Force
+    } else {
+        Read-Host ("Password for {0}" -f (Split-Path -Path $Path -Leaf)) -AsSecureString
+    }
+    try {
+        $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $Path, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
+    }
+    catch {
+        $inner = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        throw ("Could not open the certificate {0} (wrong password or not a PFX): {1}" -f $Path, $inner)
+    }
+
+    $problem = $null
+    $eku = $cert.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] }
+    if (-not $cert.HasPrivateKey) {
+        $problem = 'it does not contain the private key (export it as PFX with the private key)'
+    }
+    elseif ($eku -and -not ($eku.EnhancedKeyUsages | Where-Object Value -eq '1.3.6.1.5.5.7.3.3')) {
+        $problem = 'it is not a code-signing certificate'
+    }
+    elseif ($cert.NotAfter -lt (Get-Date)) {
+        $problem = "it expired on $($cert.NotAfter)"
+    }
+    if ($problem) {
+        $cert.Dispose()
+        throw ("Cannot sign with {0}: {1}." -f $Path, $problem)
+    }
+    return $cert
+}
+
+function Invoke-FileSigning {
+    param(
+        [Parameter(Mandatory)] [string[]] $Files,
+        [Parameter(Mandatory)] $Certificate,
+        [AllowEmptyString()] [string] $TimestampServer
+    )
+
+    foreach ($file in $Files) {
+        $params = @{ LiteralPath = $file; Certificate = $Certificate; HashAlgorithm = 'SHA256' }
+        if ($TimestampServer) { $params.TimestampServer = $TimestampServer }
+        try {
+            $result = Set-AuthenticodeSignature @params
+        }
+        catch {
+            throw ("Signing failed for {0}: {1}" -f $file, $_.Exception.Message)
+        }
+        # Untrusted (self-signed) roots still produce a signature but report
+        # UnknownError, so verify the signer instead of the status.
+        $actual = Get-AuthenticodeSignature -LiteralPath $file
+        if (-not $actual.SignerCertificate -or $actual.SignerCertificate.Thumbprint -ne $Certificate.Thumbprint) {
+            throw ("Signing failed for {0}: {1}" -f $file, $result.StatusMessage)
+        }
+        if ($TimestampServer -and -not $actual.TimeStamperCertificate) {
+            throw ("{0} was signed without a timestamp. Check the connection to {1}." -f $file, $TimestampServer)
+        }
+        if ($actual.Status -eq 'Valid') {
+            Write-Host ("Signed: {0}" -f $file) -ForegroundColor Green
+        } else {
+            Write-Host ("Signed (not trusted on this PC: {0}): {1}" -f $actual.StatusMessage, $file) -ForegroundColor Yellow
+        }
+    }
+}
+
+function Find-InnoCompiler {
+    $cmd = Get-Command iscc -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+    )
+    $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+}
+
+function Invoke-DesktopInstaller {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)] [string] $ConfigFile,
+        [string] $CertificatePath,
+        [switch] $AllowChange
+    )
+
+    $desktopPath = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'desktop'
+    $innoScript = Join-Path $desktopPath 'installer' 'TimeTracker.iss'
+    $publishPath = Join-Path $desktopPath 'bin' 'Release' 'net10.0-windows' 'win-x64' 'publish'
+    $outputPath = Join-Path $desktopPath 'bin' 'Installer'
+    if (-not (Test-Path -LiteralPath $innoScript -PathType Leaf)) {
+        throw "Inno Setup script not found: $innoScript"
+    }
+    $iscc = Find-InnoCompiler
+    if (-not $iscc) {
+        throw 'Inno Setup 6 (ISCC.exe) was not found. Install it with: winget install JRSoftware.InnoSetup'
+    }
+
+    $whatIf = [bool] $WhatIfPreference
+    $signing = Resolve-SigningSettings -ConfigFile $ConfigFile -CertificatePath $CertificatePath -AllowChange:$AllowChange -NoPrompt:$whatIf
+
+    if ($whatIf) {
+        Invoke-DesktopPublish
+        $certText = if ($signing.CertificatePath) { $signing.CertificatePath } else { '(asked with a file dialog)' }
+        Write-Host ("[WhatIf] Would sign TimeTracker.Desktop.exe/.dll with {0}" -f $certText) -ForegroundColor DarkGray
+        Write-Host ("[WhatIf] Would run: {0} {1}" -f $iscc, $innoScript) -ForegroundColor DarkGray
+        Write-Host ("[WhatIf] Would sign the installer in {0}" -f $outputPath) -ForegroundColor DarkGray
+        if ($signing.Save) {
+            Write-Host ("[WhatIf] Would save the certificate path to {0}" -f $ConfigFile) -ForegroundColor DarkGray
+        }
+        return
+    }
+
+    Write-Host ("Certificate: {0}" -f $signing.CertificatePath) -ForegroundColor Cyan
+    $cert = Get-SigningCertificate -Path $signing.CertificatePath
+    try {
+        if ($signing.Save) {
+            Save-SigningConfig -File $ConfigFile -CertificatePath $signing.CertificatePath -TimestampServer $signing.TimestampServer
+            Write-Host ("Saved certificate path to {0}" -f $ConfigFile) -ForegroundColor DarkGray
+        }
+
+        Invoke-DesktopPublish
+        $appFiles = @('TimeTracker.Desktop.exe', 'TimeTracker.Desktop.dll') |
+            ForEach-Object { Join-Path $publishPath $_ } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+        Invoke-FileSigning -Files $appFiles -Certificate $cert -TimestampServer $signing.TimestampServer
+
+        $info = (Get-Item -LiteralPath (Join-Path $publishPath 'TimeTracker.Desktop.exe')).VersionInfo
+        $version = '{0}.{1}.{2}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart
+        if ($version -eq '0.0.0') { $version = '1.0.0' }
+
+        New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
+        $setup = Join-Path $outputPath "TimeTrackerSetup-$version.exe"
+        Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+        & $iscc '/Q' "/DAppVersion=$version" "/DSourceDir=$publishPath" "/DOutputDir=$outputPath" $innoScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed (exit $LASTEXITCODE)."
+        }
+        if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+            throw "Inno Setup succeeded but the installer was not found: $setup"
+        }
+        Invoke-FileSigning -Files $setup -Certificate $cert -TimestampServer $signing.TimestampServer
+    }
+    finally {
+        $cert.Dispose()
+    }
+
+    Write-Host ''
+    Write-Host ("Installer created: {0}" -f $setup) -ForegroundColor Green
+    Write-Host 'Install the public certificate (.cer) as trusted on each PC so the signature is recognized.'
+}
+
 function Invoke-NetlifyDeploy {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1607,12 +1935,17 @@ try {
     if ($BuildDesktop -and ($UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl)) {
         throw 'Cannot combine -BuildDesktop with another single-shot action.'
     }
+    if ($BuildInstaller -and ($BuildDesktop -or $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl)) {
+        throw 'Cannot combine -BuildInstaller with another single-shot action.'
+    }
 
     # CLI params: single-shot mode (run once, exit). Without them the menu
     # loops until the user picks Exit or presses Esc.
-    $singleShot = $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl -or $BuildDesktop
+    $singleShot = $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl -or $BuildDesktop -or $BuildInstaller
     $mode = $null
-    if ($BuildDesktop) {
+    if ($BuildInstaller) {
+        $mode = 'Installer'
+    } elseif ($BuildDesktop) {
         $mode = 'Desktop'
     } elseif ($UndeployId -or $UndeployAll) {
         $mode = 'Undeploy'
@@ -1638,6 +1971,9 @@ try {
         switch ($mode) {
             'Desktop' {
                 Invoke-DesktopPublish
+            }
+            'Installer' {
+                Invoke-DesktopInstaller -ConfigFile $SigningConfigFile -CertificatePath $CertificatePath -AllowChange:(-not $singleShot)
             }
             'Update' {
                 $url = $null
