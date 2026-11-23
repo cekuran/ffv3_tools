@@ -4,7 +4,7 @@
     Manages Google Apps Script deployments for the backend project.
 
 .DESCRIPTION
-    Nine actions are available and chosen interactively from a keyboard
+    Ten actions are available and chosen interactively from a keyboard
     picker (Up/Down to move, Enter to select, Esc to cancel). After every
     action except Exit, the script pauses and shows the menu again so you
     can chain multiple actions in a single run:
@@ -39,25 +39,25 @@
          removed deployment afterwards and will need to be updated with
          action 1.
 
-      4. Start a local HTTP server in the frontend folder: picks a free
-         port (8000-8099) and launches `python -m http.server` (or
-         `npx http-server` as a fallback) in a new window so index.html
-         can be previewed in a browser.
-
-      5. Deploy the Cloudflare Worker (proxy/): runs `npm install` (when
+      4. Deploy the Cloudflare Worker (proxy/): runs `npm install` (when
          needed) and `npx wrangler deploy` inside proxy/. Parses the
          Worker URL from the wrangler output and saves it to the
          [cloudflare] section of release_info.txt. Optionally updates
          API_URL in index.html to the new Worker URL after confirmation.
 
-      6. Deploy the frontend over Netlify: runs `netlify deploy --dir
+      5. Deploy the frontend over Netlify: runs `netlify deploy --dir
          <frontend> --no-build --prod` from the repo root, then writes
-         the Production URL and Unique deploy URL to release_info_netlify.txt.
+         the Production URL and Unique deploy URL to release_info.txt.
 
-      7. Seed release_info.txt from current deployments: queries each
+      6. Seed release_info.txt from current deployments: queries each
          service for its latest deploy and writes the corresponding
          section (one query per section: clasp, wrangler, netlify). Any
          section that cannot be queried is left as-is.
+
+      7. Start a local HTTP server in the frontend folder: picks a free
+         port (8000-8099) and launches `python -m http.server` (or
+         `npx http-server` as a fallback) in a new window so index.html
+         can be previewed in a browser.
 
       8. Start the local Cloudflare Worker dev server (proxy/): installs
          deps if needed, reads the current TARGET from wrangler.toml,
@@ -71,11 +71,14 @@
          proxy_oppo/.proxy-oppo.env. Does not deploy.
          Also offered right after action 2 (or forced with -UpdateProxies).
 
-     10. Exit the script.
+     10. Build and publish the Windows desktop application: runs
+         `dotnet publish` for win-x64 with the .NET runtime included.
+         This creates a publish folder, not an installer.
 
-    When -Description, -UndeployId, or -UndeployAll is supplied on the
-    command line the picker is skipped and the matching action runs
-    directly without confirmation.
+     11. Exit the script.
+
+    When -Description, -UndeployId, -UndeployAll, -DeploymentId, -ApiUrl,
+    or -BuildDesktop is supplied, the matching action runs without the picker.
 
 .PARAMETER BackendPath
     Path to the clasp project folder (must contain .clasp.json).
@@ -137,6 +140,10 @@
     undeploy action directly without the typed confirmation prompt.
     Cannot be combined with -UndeployId.
 
+.PARAMETER BuildDesktop
+    Publish the Windows desktop app for win-x64 without the menu. Cannot be
+    combined with another single-shot action. Requires the .NET 10 SDK.
+
 .PARAMETER WhatIf
     If set, performs a dry-run. For the update action it lists
     deployments, lets you pick, and prints the resulting URL but never
@@ -144,7 +151,8 @@
     commands that would run without running them. For the undeploy action
     it lists deployments, lets you pick, and prints the clasp undeploy
     command that would run without running it. For the Netlify action
-    it prints the netlify command that would run without running it.
+    it prints the netlify command that would run without running it. For
+    -BuildDesktop it prints the dotnet publish command without running it.
 
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1
@@ -160,6 +168,8 @@
     pwsh ./tools/Set-ApiDeployment.ps1 -DeploymentId 'AKfycbx...'
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1 -ApiUrl 'https://tasktime-cors-proxy.algo.workers.dev'
+.EXAMPLE
+    pwsh ./tools/Set-ApiDeployment.ps1 -BuildDesktop
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -177,7 +187,8 @@ param(
     [string] $DeploymentId,
     [ValidateNotNullOrEmpty()]
     [string] $ApiUrl,
-    [switch] $UndeployAll
+    [switch] $UndeployAll,
+    [switch] $BuildDesktop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -481,7 +492,7 @@ function Show-Picker {
 
 function Show-MainMenu {
     # Top-level action picker. Returns the chosen action key
-    # ('Update', 'Deploy', 'Undeploy', 'Localhost', 'Proxy', 'Netlify', 'Seed', 'ProxyDev' or 'Exit') or $null if the user cancels.
+    # Returns the selected action key, or $null if the user cancels.
     $options = @(
         [pscustomobject]@{ Key = 'Update';    Label = 'Update API_URL in index.html' }
         [pscustomobject]@{ Key = 'Deploy';    Label = 'Deploy a new Apps Script version' }
@@ -492,6 +503,7 @@ function Show-MainMenu {
         [pscustomobject]@{ Key = 'Localhost'; Label = 'Start a local HTTP server in the frontend folder' }
         [pscustomobject]@{ Key = 'ProxyDev';  Label = 'Start local Cloudflare Worker dev server (wrangler dev)' }
         [pscustomobject]@{ Key = 'SyncProxies'; Label = 'Update proxy/ and proxy_oppo/ with an Apps Script deployment URL' }
+        [pscustomobject]@{ Key = 'Desktop';   Label = 'Build and publish the Windows desktop app (win-x64)' }
         [pscustomobject]@{ Key = 'Exit';      Label = 'Exit the script' }
     )
     $choice = Show-ListPicker -Options $options -Title 'Choose an action:'
@@ -1480,6 +1492,44 @@ function Invoke-Undeploy {
     }
 }
 
+function Invoke-DesktopPublish {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    $desktopPath = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'desktop'
+    $project = Join-Path $desktopPath 'TimeTracker.Desktop.csproj'
+    if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
+        throw "Desktop project not found: $project"
+    }
+    $dotnet = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $dotnet) {
+        throw 'dotnet SDK is not installed or not on PATH. Install the .NET 10 SDK.'
+    }
+
+    $project = (Resolve-Path -LiteralPath $project).Path
+    $cmd = @('publish', $project, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true')
+    if (-not $PSCmdlet.ShouldProcess($project, 'Publish Windows desktop app for win-x64')) {
+        if ($WhatIfPreference) {
+            Write-Host ("[WhatIf] Would run: dotnet {0}" -f ($cmd -join ' ')) -ForegroundColor DarkGray
+        }
+        return
+    }
+
+    & $dotnet.Source @cmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish failed (exit $LASTEXITCODE)."
+    }
+    $publishPath = Join-Path $desktopPath 'bin' 'Release' 'net10.0-windows' 'win-x64' 'publish'
+    $executable = Join-Path $publishPath 'TimeTracker.Desktop.exe'
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        throw "dotnet publish succeeded but the executable was not found: $executable"
+    }
+    Write-Host ''
+    Write-Host ("Published Windows app: {0}" -f $executable) -ForegroundColor Green
+    Write-Host ("Copy the entire folder to distribute it: {0}" -f $publishPath)
+    Write-Host 'The target PC requires the WebView2 Runtime.'
+}
+
 function Invoke-NetlifyDeploy {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1554,12 +1604,17 @@ try {
     if ($DeploymentId -and $ApiUrl) {
         throw "Cannot specify both -DeploymentId and -ApiUrl."
     }
+    if ($BuildDesktop -and ($UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl)) {
+        throw 'Cannot combine -BuildDesktop with another single-shot action.'
+    }
 
     # CLI params: single-shot mode (run once, exit). Without them the menu
     # loops until the user picks Exit or presses Esc.
-    $singleShot = $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl
+    $singleShot = $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl -or $BuildDesktop
     $mode = $null
-    if ($UndeployId -or $UndeployAll) {
+    if ($BuildDesktop) {
+        $mode = 'Desktop'
+    } elseif ($UndeployId -or $UndeployAll) {
         $mode = 'Undeploy'
     } elseif ($Description) {
         $mode = 'Deploy'
@@ -1581,6 +1636,9 @@ try {
         }
 
         switch ($mode) {
+            'Desktop' {
+                Invoke-DesktopPublish
+            }
             'Update' {
                 $url = $null
 
