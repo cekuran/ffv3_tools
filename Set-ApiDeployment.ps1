@@ -33,11 +33,24 @@
          `clasp deploy -d <description>`, then shows the resulting
          deployment (id and description) and writes it to release_info.txt.
 
-      3. Undeploy an Apps Script deployment: lists current deployments,
-         shows an interactive picker, and runs `clasp undeploy <id>` after
-         a typed confirmation. The frontend API_URL may still point to the
-         removed deployment afterwards and will need to be updated with
-         action 1.
+      3. Undeploy Apps Script deployments: offers three modes, all behind
+         a typed confirmation:
+
+             a. Old: removes every versioned deployment that is not in
+                use (default clean-up after a deploy).
+             b. Pick: multi-select picker (Space to toggle, A for all).
+             c. All: removes every versioned deployment, including the
+                ones in use (breaks production until the next deploy).
+
+         "In use" means referenced by the Cloudflare Worker TARGET in
+         proxy/wrangler.toml, the TARGET in proxy_oppo/, the
+         [google-app-script] section of release_info.txt, or API_URL in
+         index.html. The @HEAD deployment
+         is read-only and always skipped. Each id is removed with its own
+         `clasp undeploy <id>` call (retried on quota/network errors), the
+         list is re-read to verify, and a per-deployment summary is
+         printed. release_info.txt is only touched when the deployment it
+         records is removed.
 
       4. Deploy the Cloudflare Worker (proxy/): runs `npm install` (when
          needed) and `npx wrangler deploy` inside proxy/. Parses the
@@ -88,9 +101,9 @@
 
      12. Exit the script.
 
-    When -Description, -UndeployId, -UndeployAll, -DeploymentId, -ApiUrl,
-    -BuildDesktop or -BuildInstaller is supplied, the matching action runs
-    without the picker.
+    When -Description, -UndeployId, -UndeployOld, -UndeployAll, -DeploymentId,
+    -ApiUrl, -BuildDesktop or -BuildInstaller is supplied, the matching action
+    runs without the picker (undeploy actions also skip the confirmation).
 
 .PARAMETER BackendPath
     Path to the clasp project folder (must contain .clasp.json).
@@ -141,16 +154,21 @@
     deploy action directly.
 
 .PARAMETER UndeployId
-    Deployment ID to undeploy. When provided (and -UndeployAll is not)
-    the script skips the main menu and runs the undeploy action directly
-    without the typed confirmation prompt. Cannot be combined with
-    -UndeployAll.
+    One or more deployment IDs to undeploy. Skips the main menu and the
+    typed confirmation. Deployments in use are skipped unless -Force.
+    Exits with code 1 if any of them could not be removed.
+
+.PARAMETER UndeployOld
+    Undeploys every versioned deployment that is not in use (Worker
+    TARGET, release_info.txt, API_URL). Skips the menu and confirmation.
 
 .PARAMETER UndeployAll
-    When set, undeploys every Apps Script deployment. When provided (and
-    -UndeployId is not) the script skips the main menu and runs the
-    undeploy action directly without the typed confirmation prompt.
-    Cannot be combined with -UndeployId.
+    Undeploys every versioned deployment, including the ones in use.
+    Skips the menu and confirmation. Only one of -UndeployId,
+    -UndeployOld and -UndeployAll can be used.
+
+.PARAMETER Force
+    With -UndeployId, also removes deployments that are in use.
 
 .PARAMETER BuildDesktop
     Publish the Windows desktop app for win-x64 without the menu. Cannot be
@@ -191,7 +209,9 @@
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1 -Description 'Add CSV export'
 .EXAMPLE
-    pwsh ./tools/Set-ApiDeployment.ps1 -UndeployId 'AKfycbx...'
+    pwsh ./tools/Set-ApiDeployment.ps1 -UndeployId 'AKfycbx...','AKfycby...'
+.EXAMPLE
+    pwsh ./tools/Set-ApiDeployment.ps1 -UndeployOld
 .EXAMPLE
     pwsh ./tools/Set-ApiDeployment.ps1 -UndeployAll
 .EXAMPLE
@@ -216,12 +236,14 @@ param(
     [string] $Description,
     [switch] $UpdateProxies,
     [ValidateNotNullOrEmpty()]
-    [string] $UndeployId,
+    [string[]] $UndeployId,
     [ValidateNotNullOrEmpty()]
     [string] $DeploymentId,
     [ValidateNotNullOrEmpty()]
     [string] $ApiUrl,
     [switch] $UndeployAll,
+    [switch] $UndeployOld,
+    [switch] $Force,
     [switch] $BuildDesktop,
     [switch] $BuildInstaller,
     [ValidateNotNullOrEmpty()]
@@ -534,7 +556,7 @@ function Show-MainMenu {
     $options = @(
         [pscustomobject]@{ Key = 'Update';    Label = 'Update API_URL in index.html' }
         [pscustomobject]@{ Key = 'Deploy';    Label = 'Deploy a new Apps Script version' }
-        [pscustomobject]@{ Key = 'Undeploy';  Label = 'Undeploy an Apps Script deployment' }
+        [pscustomobject]@{ Key = 'Undeploy';  Label = 'Undeploy Apps Script deployments' }
         [pscustomobject]@{ Key = 'Proxy';     Label = 'Deploy the Cloudflare Worker (proxy/)' }
         [pscustomobject]@{ Key = 'Netlify';   Label = 'Deploy the frontend over Netlify' }
         [pscustomobject]@{ Key = 'Seed';      Label = 'Seed release_info.txt from current deployments' }
@@ -1453,21 +1475,127 @@ function Invoke-PushDeployment {
     return $newDep
 }
 
+function Get-ProtectedDeploymentIds {
+    # Deployment ids that are live somewhere (Cloudflare Worker TARGET,
+    # proxy_oppo TARGET, release_info.txt, index.html API_URL). Returns a hashtable
+    # id -> reason so callers can skip them and explain why.
+    [CmdletBinding()]
+    param(
+        [string] $ProxyPath,
+        [string] $ProxyOppoPath,
+        [string] $ReleaseInfoFile,
+        [string] $FrontendFile
+    )
+
+    $protected = @{}
+    $addId = {
+        param([string] $Id, [string] $Reason)
+        if ([string]::IsNullOrWhiteSpace($Id)) { return }
+        if ($protected.ContainsKey($Id)) { $protected[$Id] = "$($protected[$Id]), $Reason" }
+        else { $protected[$Id] = $Reason }
+    }
+    $addFromUrl = {
+        param([string] $Text, [string] $Reason)
+        if ([string]::IsNullOrWhiteSpace($Text)) { return }
+        foreach ($m in [regex]::Matches($Text, 'macros/s/(?<id>[A-Za-z0-9_-]+)/exec')) {
+            & $addId $m.Groups['id'].Value $Reason
+        }
+    }
+
+    try {
+        if ($ProxyPath) {
+            & $addFromUrl (Get-WranglerTarget -File (Join-Path $ProxyPath 'wrangler.toml')) 'Cloudflare Worker TARGET'
+        }
+    } catch { Write-Verbose ("Could not read wrangler TARGET: {0}" -f $_.Exception.Message) }
+
+    foreach ($oppoFile in @(
+        @{ File = $(if ($ProxyOppoPath) { Join-Path $ProxyOppoPath '.proxy-oppo.env' }); Reason = 'proxy_oppo TARGET' }
+        @{ File = $(if ($ProxyOppoPath) { Join-Path $ProxyOppoPath 'src' 'index.js' }); Reason = 'proxy_oppo DEFAULT_TARGET' }
+    )) {
+        try {
+            if ($oppoFile.File -and (Test-Path -LiteralPath $oppoFile.File)) {
+                & $addFromUrl (Get-Content -LiteralPath $oppoFile.File -Raw -Encoding UTF8) $oppoFile.Reason
+            }
+        } catch { Write-Verbose ("Could not read {0}: {1}" -f $oppoFile.File, $_.Exception.Message) }
+    }
+
+    try {
+        if ($ReleaseInfoFile) {
+            $gas = Read-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+            if ($gas) { & $addId $gas['DeploymentId'] 'release_info.txt' }
+        }
+    } catch { Write-Verbose ("Could not read release_info.txt: {0}" -f $_.Exception.Message) }
+
+    try {
+        if ($FrontendFile -and (Test-Path -LiteralPath $FrontendFile)) {
+            $html = Get-Content -LiteralPath $FrontendFile -Raw -Encoding UTF8
+            if ($html -match "const\s+API_URL\s*=\s*'(?<u>[^']*)'") {
+                & $addFromUrl $matches['u'] 'index.html API_URL'
+            }
+        }
+    } catch { Write-Verbose ("Could not read API_URL: {0}" -f $_.Exception.Message) }
+
+    return $protected
+}
+
+function Invoke-ClaspUndeployOne {
+    # Runs `clasp undeploy <id>` once. Returns @{ Ok; Message; Transient }.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Id
+    )
+
+    Push-Location -LiteralPath $Path
+    try {
+        $raw = & clasp undeploy $Id 2>&1
+        $exit = $LASTEXITCODE
+    }
+    catch {
+        $raw = @($_.Exception.Message)
+        $exit = 1
+    }
+    finally {
+        Pop-Location
+    }
+
+    $text = (@($raw) |
+        ForEach-Object { [regex]::Replace([string]$_, '\x1B\[[0-9;]*[A-Za-z]', '').Trim() } |
+        Where-Object { $_ -and $_ -notmatch '^Deleting deployment' }) -join ' '
+
+    return [pscustomobject]@{
+        Ok        = ($exit -eq 0)
+        Message   = $text
+        # Quota / rate limit / network hiccups are worth retrying; anything
+        # else (permissions, read-only, invalid id) will fail again.
+        Transient = ($exit -ne 0 -and $text -match '(?i)quota|rate|429|500|502|503|504|backend error|internal|timeout|timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket')
+    }
+}
+
 function Invoke-Undeploy {
+    # Undeploys one or more Apps Script deployments, one clasp call per id,
+    # with retries on transient errors, then re-lists to verify each one is
+    # really gone. Returns one result object per requested id with Status:
+    # Deleted, Failed, Skipped or WhatIf.
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory)] [string] $Path,
-        [string] $DeploymentId,
-        [switch] $All
+        [string[]] $DeploymentId,
+        [switch] $All,
+        # id -> reason. These are skipped unless -IncludeProtected.
+        [hashtable] $Protected = @{},
+        [switch] $IncludeProtected,
+        [int] $MaxAttempts = 3
     )
 
-    if ($All -and $DeploymentId) {
+    # `pwsh -File` hands a list over as one string ("'a','b'"), so split it.
+    $ids = @($DeploymentId | ForEach-Object { [string]$_ -split "[,;\s'`"]+" } | Where-Object { $_ } | Select-Object -Unique)
+    if ($All -and $ids.Count -gt 0) {
         throw "Specify either -DeploymentId or -All, not both."
     }
-    if (-not $All -and [string]::IsNullOrWhiteSpace($DeploymentId)) {
+    if (-not $All -and $ids.Count -eq 0) {
         throw "Specify either -DeploymentId or -All."
     }
-
     if (-not (Test-Path -LiteralPath $Path)) {
         throw "Backend path not found: $Path"
     }
@@ -1475,59 +1603,230 @@ function Invoke-Undeploy {
         throw "clasp CLI is not installed or not on PATH. Install with: npm i -g @google/clasp"
     }
 
-    $claspArgs = if ($All) { @('--all') } else { @($DeploymentId) }
-    $argDisplay = $claspArgs -join ' '
+    $current = @(Get-DeploymentsJson -Path $Path)
+    $byId = @{}
+    foreach ($d in $current) { $byId[[string]$d.DeploymentId] = $d }
+    if ($All) { $ids = @($current | ForEach-Object { [string]$_.DeploymentId }) }
 
-    if (-not $PSCmdlet.ShouldProcess("$Path (clasp undeploy $argDisplay)", 'Undeploy deployment')) {
-        Write-Host ("[WhatIf] Would run: clasp undeploy $argDisplay in $Path") -ForegroundColor DarkGray
-        return
-    }
-
-    Push-Location -LiteralPath $Path
-    try {
-        $raw = & clasp undeploy @claspArgs 2>&1
-        $exit = $LASTEXITCODE
-    }
-    finally {
-        Pop-Location
-    }
-    if ($exit -ne 0) {
-        throw "clasp undeploy failed (exit $exit):`n$raw"
-    }
-    foreach ($line in @($raw | Where-Object { $_ -is [string] })) {
-        Write-Host $line
+    $results = New-Object System.Collections.Generic.List[object]
+    $newResult = {
+        param($Id, $Dep, [string] $Status, [string] $Message)
+        [pscustomobject]@{
+            Id          = $Id
+            Version     = if ($Dep -and $null -ne $Dep.VersionNumber) { [string]$Dep.VersionNumber } elseif ($Dep) { 'HEAD' } else { '?' }
+            Description = if ($Dep) { [string]$Dep.Description } else { '' }
+            Status      = $Status
+            Message     = $Message
+        }
     }
 
-    # Verify the undeploy actually archived. clasp undeploy exits 0 even
-    # when the Apps Script API silently rejects the archive request, so the
-    # deployment can stay "Active" in GAS online. Give the API a moment,
-    # list deployments again, and warn if the target is still there.
-    Start-Sleep -Seconds 2
-    try {
-        $remaining = @(Get-SortedDeployments -Path $Path)
-        $stillActive = $false
-        if ($All) {
-            if ($remaining.Count -gt 0) {
-                $stillActive = $true
-                Write-Warning ("clasp undeploy --all returned success but {0} deployment(s) still appear active:" -f $remaining.Count)
-                foreach ($item in $remaining) {
-                    Write-Warning ("  - {0} @{1}" -f $item.Id, $item.Version)
+    $targets = New-Object System.Collections.Generic.List[object]
+    foreach ($id in $ids) {
+        $dep = $byId[$id]
+        if (-not $dep) {
+            $results.Add((& $newResult $id $null 'Skipped' 'Not found in clasp list-deployments (already removed?)'))
+            continue
+        }
+        if ($null -eq $dep.VersionNumber) {
+            $results.Add((& $newResult $id $dep 'Skipped' '@HEAD deployment is read-only and cannot be removed'))
+            continue
+        }
+        if ($Protected.ContainsKey($id) -and -not $IncludeProtected) {
+            $results.Add((& $newResult $id $dep 'Skipped' ("In use by: {0}" -f $Protected[$id])))
+            continue
+        }
+        $targets.Add($dep)
+    }
+
+    $total = $targets.Count
+    $i = 0
+    foreach ($dep in $targets) {
+        $i++
+        $id = [string]$dep.DeploymentId
+        $label = "@{0} {1} {2}" -f $dep.VersionNumber, $dep.Description, $id
+        if (-not $PSCmdlet.ShouldProcess($label, 'clasp undeploy')) {
+            $results.Add((& $newResult $id $dep 'WhatIf' ''))
+            continue
+        }
+
+        Write-Host ("[{0}/{1}] Undeploying @{2} {3} ..." -f $i, $total, $dep.VersionNumber, $dep.Description) -NoNewline
+        $res = $null
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            $res = Invoke-ClaspUndeployOne -Path $Path -Id $id
+            if ($res.Ok -or -not $res.Transient -or $attempt -eq $MaxAttempts) { break }
+            $delay = [math]::Pow(2, $attempt)
+            Write-Host (" retry in {0}s" -f $delay) -ForegroundColor DarkYellow -NoNewline
+            Start-Sleep -Seconds $delay
+        }
+        if ($res.Ok) {
+            Write-Host ' ok' -ForegroundColor Green
+            $results.Add((& $newResult $id $dep 'Deleted' $res.Message))
+        } else {
+            Write-Host ' FAILED' -ForegroundColor Red
+            $results.Add((& $newResult $id $dep 'Failed' $res.Message))
+        }
+        # Small pause between calls keeps us clear of the Apps Script API
+        # per-user rate limit when removing many deployments.
+        if ($i -lt $total) { Start-Sleep -Milliseconds 400 }
+    }
+
+    # clasp may exit 0 while the deployment is still listed; re-list and
+    # downgrade those to Failed so the summary never lies.
+    $deleted = @($results | Where-Object Status -eq 'Deleted')
+    if ($deleted.Count -gt 0) {
+        Start-Sleep -Seconds 2
+        try {
+            $remainingIds = @(Get-DeploymentsJson -Path $Path | ForEach-Object { [string]$_.DeploymentId })
+            foreach ($r in $deleted) {
+                if ($remainingIds -contains $r.Id) {
+                    $r.Status = 'Failed'
+                    $r.Message = 'clasp reported success but the deployment is still listed. Archive it by hand in Apps Script (Deploy > Manage deployments).'
                 }
             }
         }
-        elseif ($DeploymentId) {
-            $match = @($remaining | Where-Object { [string]$_.Id -eq $DeploymentId })
-            if ($match.Count -gt 0) {
-                $stillActive = $true
-                Write-Warning ("Deployment {0} still appears in the list after undeploy." -f $DeploymentId)
-            }
-        }
-        if ($stillActive) {
-            Write-Warning 'Confirm in GAS online (Deploy > Manage deployments). If shown as Active, archive by hand (Archive button).'
+        catch {
+            Write-Warning ("Could not verify undeploy: {0}" -f $_.Exception.Message)
         }
     }
-    catch {
-        Write-Verbose ("Post-undeploy verification failed: {0}" -f $_.Exception.Message)
+
+    return $results.ToArray()
+}
+
+function Write-UndeploySummary {
+    [CmdletBinding()]
+    param([object[]] $Results)
+
+    $Results = @($Results)
+    if ($Results.Count -eq 0) {
+        Write-Host 'Nothing to undeploy.' -ForegroundColor Yellow
+        return
+    }
+    Write-Host ''
+    Write-Host 'Undeploy summary:' -ForegroundColor Cyan
+    foreach ($r in $Results) {
+        $color = switch ($r.Status) {
+            'Deleted' { 'Green' }
+            'Failed'  { 'Red' }
+            'WhatIf'  { 'DarkGray' }
+            default   { 'Yellow' }
+        }
+        $line = "  {0,-8} @{1,-5} {2,-12} {3}" -f $r.Status, $r.Version, $r.Description, $r.Id
+        Write-Host $line -ForegroundColor $color
+        if ($r.Status -in @('Failed', 'Skipped') -and $r.Message) {
+            Write-Host ("           {0}" -f $r.Message) -ForegroundColor DarkGray
+        }
+    }
+    $counts = $Results | Group-Object Status | ForEach-Object { "{0} {1}" -f $_.Count, $_.Name.ToLower() }
+    Write-Host ("  Total: {0}" -f ($counts -join ', ')) -ForegroundColor Cyan
+}
+
+function Complete-Undeploy {
+    # Prints the summary and drops the [google-app-script] section of
+    # release_info.txt only when the deployment it records was removed.
+    # Returns $true when every attempted deployment was removed.
+    [CmdletBinding()]
+    param(
+        [object[]] $Results,
+        [Parameter(Mandatory)] [string] $ReleaseInfoFile
+    )
+
+    $Results = @($Results)
+    Write-UndeploySummary -Results $Results
+
+    $gas = Read-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+    if ($gas -and $gas['DeploymentId']) {
+        $hit = @($Results | Where-Object { $_.Status -eq 'Deleted' -and $_.Id -eq $gas['DeploymentId'] })
+        if ($hit.Count -gt 0) {
+            Remove-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+            Write-Host 'Removed [google-app-script] from release_info.txt (its deployment was undeployed).' -ForegroundColor Yellow
+        }
+    }
+
+    $failed = @($Results | Where-Object Status -eq 'Failed')
+    return ($failed.Count -eq 0)
+}
+
+function Show-MultiPicker {
+    # Arrow-key multi-select over deployments. Items with a non-empty
+    # Locked property are shown but cannot be selected. Returns the
+    # selected items (possibly empty) or $null when the user cancels.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Items,
+        [string] $Title = 'Select deployments'
+    )
+
+    $Items = @($Items)
+    if ($Items.Count -eq 0) {
+        Write-Host 'No deployments found.' -ForegroundColor Red
+        return $null
+    }
+
+    $checked = New-Object 'bool[]' $Items.Count
+    $sel = 0
+    $top = 0
+
+    function Render {
+        param($Items, $Checked, [int] $Sel, [int] $Top, [int] $Rows, [string] $Title)
+        Clear-Host
+        Write-Host $Title -ForegroundColor Cyan
+        Write-Host 'Up/Down move, Space toggle, A select all/none, Enter confirm, Esc cancel.'
+        $n = @($Checked | Where-Object { $_ }).Count
+        Write-Host ("{0} selected" -f $n) -ForegroundColor DarkGray
+        $last = [math]::Min($Items.Count, $Top + $Rows) - 1
+        for ($i = $Top; $i -le $last; $i++) {
+            $it = $Items[$i]
+            $box = if ($it.Locked) { '[-]' } elseif ($Checked[$i]) { '[x]' } else { '[ ]' }
+            $prefix = if ($i -eq $Sel) { '> ' } else { '  ' }
+            $ver = if ($it.Version) { $it.Version } else { 'HEAD' }
+            $row = "{0}{1} @{2,-5} {3,-12} {4}" -f $prefix, $box, $ver, $it.Description, $it.Id
+            if ($it.Locked) { $row += "  ($($it.Locked))" }
+            if ($i -eq $Sel) {
+                Write-Host $row -ForegroundColor Black -BackgroundColor Cyan
+            } elseif ($it.Locked) {
+                Write-Host $row -ForegroundColor DarkGray
+            } elseif ($Checked[$i]) {
+                Write-Host $row -ForegroundColor Yellow
+            } else {
+                Write-Host $row
+            }
+        }
+        if ($Items.Count -gt $Rows) {
+            Write-Host ("  ({0}-{1} of {2})" -f ($Top + 1), ($last + 1), $Items.Count) -ForegroundColor DarkGray
+        }
+        [Console]::ResetColor()
+    }
+
+    $rows = [math]::Max(5, [Console]::WindowHeight - 6)
+    Render -Items $Items -Checked $checked -Sel $sel -Top $top -Rows $rows -Title $Title
+    try {
+        while ($true) {
+            $key = [Console]::ReadKey($true)
+            switch ($key.Key) {
+                'UpArrow'   { $sel = ($sel - 1 + $Items.Count) % $Items.Count }
+                'DownArrow' { $sel = ($sel + 1) % $Items.Count }
+                'Home'      { $sel = 0 }
+                'End'       { $sel = $Items.Count - 1 }
+                'Spacebar'  { if (-not $Items[$sel].Locked) { $checked[$sel] = -not $checked[$sel] } }
+                'A' {
+                    $selectable = @(0..($Items.Count - 1) | Where-Object { -not $Items[$_].Locked })
+                    $allOn = @($selectable | Where-Object { $checked[$_] }).Count -eq $selectable.Count
+                    foreach ($j in $selectable) { $checked[$j] = -not $allOn }
+                }
+                'Enter' {
+                    return ,@(0..($Items.Count - 1) | Where-Object { $checked[$_] } | ForEach-Object { $Items[$_] })
+                }
+                'Escape' { return $null }
+                default { continue }
+            }
+            if ($sel -lt $top) { $top = $sel }
+            if ($sel -ge $top + $rows) { $top = $sel - $rows + 1 }
+            Render -Items $Items -Checked $checked -Sel $sel -Top $top -Rows $rows -Title $Title
+        }
+    }
+    finally {
+        [Console]::ResetColor()
+        Clear-Host
     }
 }
 
@@ -1926,28 +2225,28 @@ function Invoke-NetlifyDeploy {
 
 try {
     # Validate mutual exclusivity first.
-    if ($UndeployAll -and $UndeployId) {
-        throw "Cannot specify both -UndeployAll and -UndeployId."
+    if (@(@($UndeployAll.IsPresent, $UndeployOld.IsPresent, [bool]$UndeployId) | Where-Object { $_ }).Count -gt 1) {
+        throw "Use only one of -UndeployId, -UndeployOld or -UndeployAll."
     }
     if ($DeploymentId -and $ApiUrl) {
         throw "Cannot specify both -DeploymentId and -ApiUrl."
     }
-    if ($BuildDesktop -and ($UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl)) {
+    if ($BuildDesktop -and ($UndeployId -or $UndeployAll -or $UndeployOld -or $Description -or $DeploymentId -or $ApiUrl)) {
         throw 'Cannot combine -BuildDesktop with another single-shot action.'
     }
-    if ($BuildInstaller -and ($BuildDesktop -or $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl)) {
+    if ($BuildInstaller -and ($BuildDesktop -or $UndeployId -or $UndeployAll -or $UndeployOld -or $Description -or $DeploymentId -or $ApiUrl)) {
         throw 'Cannot combine -BuildInstaller with another single-shot action.'
     }
 
     # CLI params: single-shot mode (run once, exit). Without them the menu
     # loops until the user picks Exit or presses Esc.
-    $singleShot = $UndeployId -or $UndeployAll -or $Description -or $DeploymentId -or $ApiUrl -or $BuildDesktop -or $BuildInstaller
+    $singleShot = $UndeployId -or $UndeployAll -or $UndeployOld -or $Description -or $DeploymentId -or $ApiUrl -or $BuildDesktop -or $BuildInstaller
     $mode = $null
     if ($BuildInstaller) {
         $mode = 'Installer'
     } elseif ($BuildDesktop) {
         $mode = 'Desktop'
-    } elseif ($UndeployId -or $UndeployAll) {
+    } elseif ($UndeployId -or $UndeployAll -or $UndeployOld) {
         $mode = 'Undeploy'
     } elseif ($Description) {
         $mode = 'Deploy'
@@ -2249,84 +2548,102 @@ try {
                 }
             }
             'Undeploy' {
+                $protected = Get-ProtectedDeploymentIds -ProxyPath $ProxyPath -ProxyOppoPath $ProxyOppoPath -ReleaseInfoFile $ReleaseInfoFile -FrontendFile $FrontendFile
+                $results = $null
+
                 if ($UndeployAll) {
-                    Write-Host ("Undeploying all deployments from {0}..." -f $BackendPath) -ForegroundColor Cyan
-                    Invoke-Undeploy -Path $BackendPath -All
-                    Write-Host ''
-                    Write-Host 'Undeployed all deployments' -ForegroundColor Green
-                    Remove-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+                    Write-Host ("Undeploying ALL versioned deployments from {0}..." -f $BackendPath) -ForegroundColor Cyan
+                    $results = Invoke-Undeploy -Path $BackendPath -All -Protected $protected -IncludeProtected
+                }
+                elseif ($UndeployOld) {
+                    Write-Host ("Undeploying every deployment not in use from {0}..." -f $BackendPath) -ForegroundColor Cyan
+                    $results = Invoke-Undeploy -Path $BackendPath -All -Protected $protected
                 }
                 elseif ($UndeployId) {
-                    Write-Host ("Undeploying {0} from {1}..." -f $UndeployId, $BackendPath) -ForegroundColor Cyan
-                    Invoke-Undeploy -Path $BackendPath -DeploymentId $UndeployId
-                    Write-Host ''
-                    Write-Host ("Undeployed {0}" -f $UndeployId) -ForegroundColor Green
-                    Remove-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+                    Write-Host ("Undeploying selected deployment(s) from {0}..." -f $BackendPath) -ForegroundColor Cyan
+                    $results = Invoke-Undeploy -Path $BackendPath -DeploymentId $UndeployId -Protected $protected -IncludeProtected:$Force
                 }
                 else {
-                    # Interactive: pick single vs all first.
-                    $subChoice = Show-ListPicker -Options @(
-                        [pscustomobject]@{ Key = 'Single'; Label = 'Undeploy a single deployment (pick from list)' }
-                        [pscustomobject]@{ Key = 'All';    Label = 'Undeploy ALL deployments' }
-                    ) -Title 'Undeploy: single or all?'
+                    $items = @(Get-SortedDeployments -Path $BackendPath)
+                    $versioned = @($items | Where-Object { $_.Version -match '^\d+$' })
+                    $old = @($versioned | Where-Object { -not $protected.ContainsKey([string]$_.Id) })
 
+                    $subChoice = Show-ListPicker -Options @(
+                        [pscustomobject]@{ Key = 'Old';  Label = ("Undeploy all old deployments, keep the ones in use ({0} to remove)" -f $old.Count) }
+                        [pscustomobject]@{ Key = 'Pick'; Label = 'Pick deployments to undeploy (Space to select several)' }
+                        [pscustomobject]@{ Key = 'All';  Label = ("Undeploy ALL versioned deployments, including the ones in use ({0})" -f $versioned.Count) }
+                    ) -Title 'Undeploy Apps Script deployments'
+
+                    $toRemove = @()
+                    $includeProtected = $false
                     if (-not $subChoice) {
                         Write-Host 'Cancelled. No changes made.' -ForegroundColor Yellow
                     }
-                    elseif ($subChoice.Key -eq 'All') {
-                        Write-Host ''
-                        Write-Host "This will undeploy EVERY deployment in $BackendPath." -ForegroundColor Yellow
-                        Write-Host 'If the frontend API_URL in index.html still points to one of them,' -ForegroundColor Yellow
-                        Write-Host 'update it via option 1 (Update) before going further.' -ForegroundColor Yellow
-                        Write-Host ''
-                        $confirm = Read-Host "Type 'yes' to undeploy ALL deployments"
-                        if ($confirm -ne 'yes') {
+                    elseif ($subChoice.Key -eq 'Pick') {
+                        $pickItems = @($items | ForEach-Object {
+                            $lock = if ($_.Version -notmatch '^\d+$') { '@HEAD, read-only' }
+                                    elseif ($protected.ContainsKey([string]$_.Id)) { 'in use: ' + $protected[[string]$_.Id] }
+                                    else { '' }
+                            [pscustomobject]@{ Id = $_.Id; Version = $_.Version; Description = $_.Description; Url = $_.Url; Locked = $lock }
+                        })
+                        $picked = Show-MultiPicker -Items $pickItems -Title "Select deployments to undeploy ($BackendPath)"
+                        if ($null -eq $picked) {
                             Write-Host 'Cancelled. No changes made.' -ForegroundColor Yellow
+                        } elseif (@($picked).Count -eq 0) {
+                            Write-Host 'Nothing selected. No changes made.' -ForegroundColor Yellow
                         } else {
-                            Invoke-Undeploy -Path $BackendPath -All
-                            Write-Host ''
-                            Write-Host 'Undeployed all deployments' -ForegroundColor Green
-                            Remove-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+                            $toRemove = @($picked)
+                        }
+                    }
+                    elseif ($subChoice.Key -eq 'Old') {
+                        $toRemove = $old
+                        if ($toRemove.Count -eq 0) {
+                            Write-Host 'No old deployments to remove: every versioned deployment is in use.' -ForegroundColor Yellow
                         }
                     }
                     else {
-                        $items = @(Get-SortedDeployments -Path $BackendPath)
-                        if ($items.Count -eq 0) {
-                            Write-Host "No deployments available for $BackendPath." -ForegroundColor Yellow
-                            exit 1
+                        $toRemove = $versioned
+                        $includeProtected = $true
+                        if ($toRemove.Count -eq 0) {
+                            Write-Host 'No versioned deployments to remove.' -ForegroundColor Yellow
                         }
+                    }
 
-                        if ($items.Count -eq 1) {
-                            $choice = $items[0]
-                            Write-Host ("Only one deployment found, will undeploy {0} ({1})." -f $choice.Version, $choice.Id) -ForegroundColor Yellow
-                        } else {
-                            $choice = Show-Picker -Items $items -Title "Select deployment to undeploy ($BackendPath)"
-                            if (-not $choice) {
-                                Write-Host "Cancelled. No changes made." -ForegroundColor Yellow
-                                exit 2
+                    if ($toRemove.Count -gt 0) {
+                        Write-Host ''
+                        Write-Host ("About to undeploy {0} deployment(s):" -f $toRemove.Count) -ForegroundColor Yellow
+                        foreach ($d in $toRemove) {
+                            $tag = if ($protected.ContainsKey([string]$d.Id)) { '  <-- IN USE: ' + $protected[[string]$d.Id] } else { '' }
+                            Write-Host ("  @{0,-5} {1,-12} {2}{3}" -f $d.Version, $d.Description, $d.Id, $tag) -ForegroundColor Yellow
+                        }
+                        $kept = @($versioned | Where-Object { $protected.ContainsKey([string]$_.Id) -and -not $includeProtected })
+                        if ($kept.Count -gt 0) {
+                            Write-Host 'Kept (in use):' -ForegroundColor Green
+                            foreach ($d in $kept) {
+                                Write-Host ("  @{0,-5} {1,-12} {2}  ({3})" -f $d.Version, $d.Description, $d.Id, $protected[[string]$d.Id]) -ForegroundColor Green
                             }
                         }
-
-                        Write-Host ''
-                        Write-Host "About to undeploy:" -ForegroundColor Yellow
-                        Write-Host ("  Id          : {0}" -f $choice.Id) -ForegroundColor Yellow
-                        Write-Host ("  Version     : {0}" -f $choice.Version) -ForegroundColor Yellow
-                        Write-Host ("  Description : {0}" -f $choice.Description) -ForegroundColor Yellow
-                        Write-Host ("  URL         : {0}" -f $choice.Url) -ForegroundColor Yellow
-                        Write-Host ''
-                        Write-Host "NOTE: If the frontend API_URL in index.html points to this deployment," -ForegroundColor Red
-                        Write-Host "      update it via option 1 (or deploy + Update) to avoid a broken frontend." -ForegroundColor Red
+                        if ($includeProtected -and @($toRemove | Where-Object { $protected.ContainsKey([string]$_.Id) }).Count -gt 0) {
+                            Write-Host ''
+                            Write-Host 'WARNING: deployments marked IN USE back the live app (Worker TARGET / API_URL).' -ForegroundColor Red
+                            Write-Host '         Removing them breaks production until you deploy a new version.' -ForegroundColor Red
+                        }
                         Write-Host ''
                         $confirm = Read-Host "Type 'yes' to confirm undeploy"
                         if ($confirm -ne 'yes') {
-                            Write-Host "Cancelled. No changes made." -ForegroundColor Yellow
-                            exit 2
+                            Write-Host 'Cancelled. No changes made.' -ForegroundColor Yellow
+                        } else {
+                            $results = Invoke-Undeploy -Path $BackendPath -DeploymentId @($toRemove | ForEach-Object { [string]$_.Id }) -Protected $protected -IncludeProtected:$includeProtected
                         }
+                    }
+                }
 
-                        Invoke-Undeploy -Path $BackendPath -DeploymentId $choice.Id
-                        Write-Host ''
-                        Write-Host ("Undeployed {0}" -f $choice.Id) -ForegroundColor Green
-                        Remove-ReleaseInfoSection -File $ReleaseInfoFile -Section 'google-app-script'
+                if ($null -ne $results) {
+                    $allOk = Complete-Undeploy -Results $results -ReleaseInfoFile $ReleaseInfoFile
+                    if (-not $allOk) {
+                        $msg = 'Some deployments could not be undeployed (see summary above).'
+                        if ($singleShot) { throw $msg }
+                        Write-Warning $msg
                     }
                 }
             }
