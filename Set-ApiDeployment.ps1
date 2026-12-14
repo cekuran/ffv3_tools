@@ -867,6 +867,45 @@ function Get-DeploymentById {
     return $match[0]
 }
 
+function Test-WranglerAuthOutput {
+    param([object[]] $Raw)
+    $text = (@($Raw) | ForEach-Object { "$_" }) -join "`n"
+    $text = [regex]::Replace($text, '\x1B\[[0-9;]*[A-Za-z]', '')
+    return ($text -notmatch 'Not logged in|token has expired|could not be refreshed|necessary to set a CLOUDFLARE_API_TOKEN|wrangler login')
+}
+
+function Confirm-WranglerAuth {
+    # Wrangler cannot open the browser OAuth flow when its output is captured
+    # (non-interactive), so check the session first and, if it's missing or
+    # expired, run `wrangler login` attached to the console.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $ProxyPath)
+
+    if ($env:CLOUDFLARE_API_TOKEN) { return }
+
+    Push-Location -LiteralPath $ProxyPath
+    try {
+        $raw = & npx wrangler whoami 2>&1
+        $exit = $LASTEXITCODE
+        if ($exit -eq 0 -and (Test-WranglerAuthOutput $raw)) { return }
+
+        Write-Host "Cloudflare session missing or expired. Opening 'wrangler login' in the browser..." -ForegroundColor Yellow
+        & npx wrangler login
+        if ($LASTEXITCODE -ne 0) {
+            throw "wrangler login failed (exit $LASTEXITCODE). Run 'npx wrangler login' in $ProxyPath or set CLOUDFLARE_API_TOKEN."
+        }
+
+        $raw = & npx wrangler whoami 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-WranglerAuthOutput $raw)) {
+            throw "Still not authenticated with Cloudflare after 'wrangler login'.`n$($raw -join "`n")"
+        }
+        Write-Host "Cloudflare login OK." -ForegroundColor Green
+    }
+    finally {
+        Pop-Location
+    }
+}
+
 function Get-CloudflareWorkerUrl {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [string] $ProxyPath)
@@ -883,6 +922,8 @@ function Get-CloudflareWorkerUrl {
         throw "Could not find 'name = ""...""' in $tomlPath"
     }
     $workerName = $matches['n']
+
+    Confirm-WranglerAuth -ProxyPath $ProxyPath
 
     Push-Location -LiteralPath $ProxyPath
     try {
@@ -1057,6 +1098,8 @@ function Invoke-WranglerDeploy {
         Write-Host "[WhatIf] Would run: npx wrangler $cmdDisplay in $ProxyPath" -ForegroundColor DarkGray
         return $null
     }
+
+    Confirm-WranglerAuth -ProxyPath $ProxyPath
 
     Push-Location -LiteralPath $ProxyPath
     try {
